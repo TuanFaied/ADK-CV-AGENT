@@ -1,0 +1,12 @@
+\documentclass{moderncv}
+\moderncvtheme[blue]{classic}
+\begin{document}
+\name{ {{content.name.split()[0]}} }{ {{content.name.split()[1:]|join(' ')}} }
+\title{ {{analysis.job_title}} }
+\begin{document}
+\makecvtitle
+\section{Experience}
+{% for exp in content.experience %}
+\cventry{ {{exp.duration}} }{ {{exp.title}} }{ {{exp.company}} }{}{}{ {{exp.description}} }
+{% endfor %}
+\end{document}

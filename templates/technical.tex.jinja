@@ -1,0 +1,19 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage{xcolor}
+\usepackage{microtype}
+\begin{document}
+\section*{\color{blue!70!black}Technical Skills}
+\begin{itemize}
+    {% for skill in content.skills %}
+    \item {{ skill }}
+    {% endfor %}
+\end{itemize}
+\section*{\color{blue!70!black}Projects}
+{% for project in content.projects %}
+\subsection*{{ project.title }}
+{{ project.description }}
+Technologies: {{ project.technologies|join(', ') }}
+Impact: {{ project.impact }}
+{% endfor %}
+\end{document}

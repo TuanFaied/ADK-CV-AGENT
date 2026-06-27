@@ -1,0 +1,16 @@
+fastapi
+uvicorn
+pydantic
+python-multipart
+
+crewai
+crewai[google-genai]
+crewai-tools
+
+langchain
+langchain-google-genai
+
+requests
+beautifulsoup4
+
+python-dotenv

@@ -1,0 +1,21 @@
+# Virtual environments
+/myenv
+/venv
+/.venv
+
+# Environment variables
+/.env
+
+# Python caching
+__pycache__/
+*.pyc
+
+# Local compilation output and logs
+*.log
+*.pdf
+*.aux
+*.out
+*.toc
+*.synctex.gz
+*.fdb_latexmk
+*.fls
