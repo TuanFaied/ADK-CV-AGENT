@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=480" />
+  <title>CV Generator</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <!-- ─── Header ──────────────────────────────────────────────── -->
+  <header class="header">
+    <div class="header-brand">
+      <svg class="header-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+        <polyline points="14 2 14 8 20 8"></polyline>
+        <line x1="16" y1="13" x2="8" y2="13"></line>
+        <line x1="16" y1="17" x2="8" y2="17"></line>
+        <polyline points="10 9 9 9 8 9"></polyline>
+      </svg>
+      <h1>CV Generator</h1>
+    </div>
+    <span class="header-badge" id="pageBadge">Detecting…</span>
+  </header>
+
+  <!-- ─── Tab Navigation ──────────────────────────────────────── -->
+  <nav class="tabs">
+    <button class="tab active" data-tab="generate">Generate</button>
+    <button class="tab" data-tab="profile">Profile Data</button>
+  </nav>
+
+  <!-- ─── Generate Tab ────────────────────────────────────────── -->
+  <section class="tab-content active" id="tab-generate">
+    <!-- Status Banner -->
+    <div class="status-banner" id="statusBanner">
+      <span class="status-icon" id="statusIcon">ℹ️</span>
+      <span class="status-text" id="statusText">Open a LinkedIn page to get started.</span>
+    </div>
+
+    <!-- Job Description -->
+    <div class="form-group">
+      <label for="jobDescription">
+        Job Description
+        <button class="btn-icon" id="btnCaptureJob" title="Capture from current page">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          Capture
+        </button>
+      </label>
+      <textarea id="jobDescription" rows="6" placeholder="Paste or capture a job description…"></textarea>
+    </div>
+
+    <!-- Template Selector -->
+    <div class="form-group">
+      <label for="templateSelect">LaTeX Template</label>
+      <select id="templateSelect">
+        <option value="mteck_resume">MTeck Resume</option>
+        <option value="rendercv_engineering">RenderCV Engineering</option>
+        <option value="rendercv_classic">RenderCV Classic</option>
+        <option value="rendercv_sb2nov">RenderCV sb2nov</option>
+        <option value="autocv">AutoCV</option>
+        <option value="template1">Template 1</option>
+      </select>
+    </div>
+
+    <!-- Action Buttons -->
+    <div class="actions">
+      <button class="btn btn-primary" id="btnGenerate" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+        </svg>
+        Generate CV
+      </button>
+      <button class="btn btn-secondary" id="btnScrapeProfile" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+          <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
+          <circle cx="12" cy="7" r="4"></circle>
+        </svg>
+        Scrape Profile
+      </button>
+    </div>
+
+    <!-- Progress Indicator -->
+    <div class="progress-container hidden" id="progressContainer">
+      <div class="progress-bar">
+        <div class="progress-fill" id="progressFill"></div>
+      </div>
+      <p class="progress-label" id="progressLabel">Generating…</p>
+    </div>
+
+    <!-- Download Area -->
+    <div class="download-area hidden" id="downloadArea">
+      <p class="download-msg">✅ CV Generated Successfully!</p>
+      <button class="btn btn-success" id="btnDownloadPdf">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+          <polyline points="7 10 12 15 17 10"></polyline>
+          <line x1="12" y1="15" x2="12" y2="3"></line>
+        </svg>
+        Download PDF
+      </button>
+      <button class="btn btn-outline" id="btnCopyLatex">Copy LaTeX Code</button>
+    </div>
+  </section>
+
+  <!-- ─── Profile Data Tab ────────────────────────────────────── -->
+  <section class="tab-content" id="tab-profile">
+    <div class="profile-summary" id="profileSummary">
+      <p class="muted">No profile data scraped yet. Navigate to your LinkedIn profile and click "Scrape Profile".</p>
+    </div>
+
+    <div class="profile-fields hidden" id="profileFields">
+      <div class="form-group">
+        <label for="profileName">Full Name</label>
+        <input type="text" id="profileName" placeholder="Full Name" />
+      </div>
+      <div class="form-group">
+        <label for="profileEmail">Email</label>
+        <input type="email" id="profileEmail" placeholder="Email (fill manually)" />
+      </div>
+      <div class="form-group">
+        <label for="profilePhone">Phone</label>
+        <input type="tel" id="profilePhone" placeholder="Phone (fill manually)" />
+      </div>
+      <div class="form-group">
+        <label for="profileAddress">Location</label>
+        <input type="text" id="profileAddress" placeholder="Location" />
+      </div>
+      <div class="form-group">
+        <label for="profileLinkedIn">LinkedIn URL</label>
+        <input type="url" id="profileLinkedIn" placeholder="LinkedIn URL" />
+      </div>
+      <div class="form-group">
+        <label for="profileGithub">GitHub URL</label>
+        <input type="url" id="profileGithub" placeholder="GitHub URL (fill manually)" />
+      </div>
+      <div class="form-group">
+        <label for="profileSummaryText">Professional Summary</label>
+        <textarea id="profileSummaryText" rows="3" placeholder="Summary / About"></textarea>
+      </div>
+      <div class="form-group">
+        <label>Experience</label>
+        <div class="json-preview" id="previewExperience">–</div>
+      </div>
+      <div class="form-group">
+        <label>Education</label>
+        <div class="json-preview" id="previewEducation">–</div>
+      </div>
+      <div class="form-group">
+        <label>Skills</label>
+        <div class="json-preview" id="previewSkills">–</div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    Powered by <strong>Google ADK</strong> &amp; <strong>Gemini</strong>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>
