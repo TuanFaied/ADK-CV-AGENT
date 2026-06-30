@@ -27,6 +27,7 @@
     downloadArea: $("#downloadArea"),
     btnDownloadPdf: $("#btnDownloadPdf"),
     btnCopyLatex: $("#btnCopyLatex"),
+    // Profile tab
     profileSummary: $("#profileSummary"),
     profileFields: $("#profileFields"),
     profileName: $("#profileName"),
@@ -39,6 +40,22 @@
     previewExperience: $("#previewExperience"),
     previewEducation: $("#previewEducation"),
     previewSkills: $("#previewSkills"),
+    previewProjects: $("#previewProjects"),
+    previewCerts: $("#previewCerts"),
+    previewLangs: $("#previewLangs"),
+    countExperience: $("#countExperience"),
+    countEducation: $("#countEducation"),
+    countSkills: $("#countSkills"),
+    countProjects: $("#countProjects"),
+    countCerts: $("#countCerts"),
+    countLangs: $("#countLangs"),
+    // Raw JSON tab
+    rawJsonOutput: $("#rawJsonOutput"),
+    btnCopyJson: $("#btnCopyJson"),
+    btnDebugDom: $("#btnDebugDom"),
+    btnClearStorage: $("#btnClearStorage"),
+    debugOutput: $("#debugOutput"),
+    debugText: $("#debugText"),
   };
 
   // ─── State ──────────────────────────────────────────────────────
@@ -112,6 +129,10 @@
     els.btnDownloadPdf.addEventListener("click", handleDownloadPdf);
     els.btnCopyLatex.addEventListener("click", handleCopyLatex);
     els.jobDescription.addEventListener("input", updateGenerateButton);
+    // Raw JSON tab
+    els.btnCopyJson.addEventListener("click", handleCopyJson);
+    els.btnDebugDom.addEventListener("click", handleDebugDom);
+    els.btnClearStorage.addEventListener("click", handleClearStorage);
   }
 
   // ─── Profile Scraping ──────────────────────────────────────────
@@ -120,21 +141,71 @@
     setStatus("info", "⏳", "Scraping profile…");
 
     getActiveTab((tab) => {
+      if (!tab?.id) {
+        setStatus("error", "❌", "No active tab found.");
+        els.btnScrapeProfile.disabled = false;
+        return;
+      }
+
+      // First try sending message to existing content script
       chrome.tabs.sendMessage(tab.id, { action: "scrapeProfile" }, (resp) => {
-        if (chrome.runtime.lastError || !resp?.success) {
-          setStatus("error", "❌", resp?.error || "Failed to scrape profile. Make sure you're on a LinkedIn profile page.");
-          els.btnScrapeProfile.disabled = false;
+        if (chrome.runtime.lastError) {
+          // Content script might not be loaded - try injecting it
+          setStatus("info", "⏳", "Injecting scraper script…");
+          chrome.scripting.executeScript(
+            { target: { tabId: tab.id }, files: ["content.js"] },
+            () => {
+              if (chrome.runtime.lastError) {
+                setStatus("error", "❌", "Cannot inject script. Make sure you're on LinkedIn.");
+                els.btnScrapeProfile.disabled = false;
+                return;
+              }
+              // Retry after injection
+              setTimeout(() => {
+                chrome.tabs.sendMessage(tab.id, { action: "scrapeProfile" }, handleScrapeResponse);
+              }, 500);
+            }
+          );
           return;
         }
-
-        profileData = resp.data;
-        chrome.storage.local.set({ cvProfileData: profileData });
-        populateProfileTab(profileData);
-        setStatus("success", "✅", `Profile scraped: ${profileData.name || "Unknown"}`);
-        els.btnScrapeProfile.disabled = false;
-        updateGenerateButton();
+        handleScrapeResponse(resp);
       });
     });
+  }
+
+  function handleScrapeResponse(resp) {
+    if (!resp?.success) {
+      setStatus("error", "❌", resp?.error || "Failed to scrape profile. Make sure you're on a LinkedIn profile page.");
+      els.btnScrapeProfile.disabled = false;
+      return;
+    }
+
+    profileData = resp.data;
+    chrome.storage.local.set({ cvProfileData: profileData });
+    populateProfileTab(profileData);
+    updateRawJson(profileData);
+
+    // Build summary
+    const sections = profileData._debug?.sectionsFound || [];
+    const method = profileData._debug?.method || "unknown";
+    const summary = [
+      `Name: ${profileData.name || "–"}`,
+      `Method: ${method}`,
+      `Sections: ${sections.length > 0 ? sections.join(", ") : "none found"}`,
+      `Exp: ${(profileData.experience || []).length}`,
+      `Edu: ${(profileData.education || []).length}`,
+      `Skills: ${(profileData.technicalSkills || []).length}`,
+    ].join(" | ");
+
+    setStatus("success", "✅", `Scraped: ${summary}`);
+    els.btnScrapeProfile.disabled = false;
+    updateGenerateButton();
+
+    // Auto-switch to Profile Data tab to show results
+    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+    document.querySelectorAll(".tab-content").forEach((tc) => tc.classList.remove("active"));
+    document.querySelector('[data-tab="profile"]').classList.add("active");
+    $("#tab-profile").classList.add("active");
   }
 
   // ─── Job Description Capture ───────────────────────────────────
@@ -187,6 +258,8 @@
         address: profileData.address || "",
         linkedIn: profileData.linkedIn || "",
         github: profileData.github || "",
+        summary: profileData.summary || "",
+        headline: profileData.headline || "",
         education: profileData.education || [],
         experience: profileData.experience || [],
         projects: profileData.projects || [],
@@ -272,6 +345,62 @@
     });
   }
 
+  // ─── Raw JSON Tab Handlers ──────────────────────────────────────
+  function handleCopyJson() {
+    const json = els.rawJsonOutput.value;
+    if (!json) return;
+    navigator.clipboard.writeText(json).then(() => {
+      els.btnCopyJson.textContent = "✓ Copied!";
+      setTimeout(() => (els.btnCopyJson.textContent = "📋 Copy"), 2000);
+    });
+  }
+
+  function handleDebugDom() {
+    getActiveTab((tab) => {
+      if (!tab?.id) {
+        els.debugOutput.classList.remove("hidden");
+        els.debugText.value = "No active tab found.";
+        return;
+      }
+      chrome.tabs.sendMessage(tab.id, { action: "debugDom" }, (resp) => {
+        els.debugOutput.classList.remove("hidden");
+        if (chrome.runtime.lastError) {
+          els.debugText.value = `Error: ${chrome.runtime.lastError.message}\n\nContent script may not be loaded on this page.`;
+          return;
+        }
+        if (resp?.success) {
+          els.debugText.value = JSON.stringify(resp.data, null, 2);
+        } else {
+          els.debugText.value = `Debug failed: ${resp?.error || "Unknown error"}`;
+        }
+      });
+    });
+  }
+
+  function handleClearStorage() {
+    chrome.storage.local.remove("cvProfileData", () => {
+      profileData = null;
+      els.profileSummary.classList.remove("hidden");
+      els.profileFields.classList.add("hidden");
+      els.rawJsonOutput.value = "";
+      setStatus("info", "ℹ️", "Stored profile data cleared.");
+      updateGenerateButton();
+    });
+  }
+
+  function updateRawJson(data) {
+    // Remove _debug from the display copy for cleanliness, but show it in a separate section
+    const displayData = { ...data };
+    const debugInfo = displayData._debug;
+    delete displayData._debug;
+
+    let jsonStr = JSON.stringify(displayData, null, 2);
+    if (debugInfo) {
+      jsonStr += "\n\n// ─── Debug Info ───\n" + JSON.stringify(debugInfo, null, 2);
+    }
+    els.rawJsonOutput.value = jsonStr;
+  }
+
   // ─── Profile Tab Management ─────────────────────────────────────
   function populateProfileTab(data) {
     els.profileSummary.classList.add("hidden");
@@ -282,10 +411,49 @@
     els.profileAddress.value = data.address || "";
     els.profileLinkedIn.value = data.linkedIn || "";
     els.profileGithub.value = data.github || "";
-    els.profileSummaryText.value = data.summary || "";
-    els.previewExperience.textContent = JSON.stringify(data.experience || [], null, 2);
-    els.previewEducation.textContent = JSON.stringify(data.education || [], null, 2);
-    els.previewSkills.textContent = (data.technicalSkills || []).join(", ") || "–";
+    els.profileSummaryText.value = data.summary || data.headline || "";
+
+    // Experience
+    const exp = data.experience || [];
+    els.countExperience.textContent = exp.length;
+    els.previewExperience.textContent = exp.length > 0
+      ? exp.map(e => `• ${e.title} @ ${e.company} (${e.duration})`).join("\n")
+      : "– No experience found";
+
+    // Education
+    const edu = data.education || [];
+    els.countEducation.textContent = edu.length;
+    els.previewEducation.textContent = edu.length > 0
+      ? edu.map(e => `• ${e.degree || e.institution} @ ${e.institution} (${e.duration})`).join("\n")
+      : "– No education found";
+
+    // Skills
+    const skills = data.technicalSkills || [];
+    els.countSkills.textContent = skills.length;
+    els.previewSkills.textContent = skills.length > 0
+      ? skills.join(", ")
+      : "– No skills found";
+
+    // Projects
+    const proj = data.projects || [];
+    els.countProjects.textContent = proj.length;
+    els.previewProjects.textContent = proj.length > 0
+      ? proj.map(p => `• ${p.title}: ${p.description || "–"}`).join("\n")
+      : "– No projects found";
+
+    // Certifications
+    const certs = data.certifications || [];
+    els.countCerts.textContent = certs.length;
+    els.previewCerts.textContent = certs.length > 0
+      ? certs.map(c => `• ${c.title} – ${c.organization}`).join("\n")
+      : "– No certifications found";
+
+    // Languages
+    const langs = data.languages || [];
+    els.countLangs.textContent = langs.length;
+    els.previewLangs.textContent = langs.length > 0
+      ? langs.map(l => `• ${l.language} (${l.proficiency})`).join("\n")
+      : "– No languages found";
   }
 
   /** Read editable fields back into profileData before generating. */
@@ -306,6 +474,7 @@
       if (result.cvProfileData) {
         profileData = result.cvProfileData;
         populateProfileTab(profileData);
+        updateRawJson(profileData);
       }
     });
   }

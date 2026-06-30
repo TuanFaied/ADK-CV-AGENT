@@ -26,6 +26,7 @@
   <nav class="tabs">
     <button class="tab active" data-tab="generate">Generate</button>
     <button class="tab" data-tab="profile">Profile Data</button>
+    <button class="tab" data-tab="rawjson">Raw JSON</button>
   </nav>
 
   <!-- ─── Generate Tab ────────────────────────────────────────── -->
@@ -141,17 +142,54 @@
         <textarea id="profileSummaryText" rows="3" placeholder="Summary / About"></textarea>
       </div>
       <div class="form-group">
-        <label>Experience</label>
+        <label>Experience (<span id="countExperience">0</span>)</label>
         <div class="json-preview" id="previewExperience">–</div>
       </div>
       <div class="form-group">
-        <label>Education</label>
+        <label>Education (<span id="countEducation">0</span>)</label>
         <div class="json-preview" id="previewEducation">–</div>
       </div>
       <div class="form-group">
-        <label>Skills</label>
+        <label>Skills (<span id="countSkills">0</span>)</label>
         <div class="json-preview" id="previewSkills">–</div>
       </div>
+      <div class="form-group">
+        <label>Projects (<span id="countProjects">0</span>)</label>
+        <div class="json-preview" id="previewProjects">–</div>
+      </div>
+      <div class="form-group">
+        <label>Certifications (<span id="countCerts">0</span>)</label>
+        <div class="json-preview" id="previewCerts">–</div>
+      </div>
+      <div class="form-group">
+        <label>Languages (<span id="countLangs">0</span>)</label>
+        <div class="json-preview" id="previewLangs">–</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ─── Raw JSON Tab ────────────────────────────────────────── -->
+  <section class="tab-content" id="tab-rawjson">
+    <div class="form-group">
+      <label>
+        Full Scraped Data (JSON)
+        <button class="btn-icon" id="btnCopyJson" title="Copy JSON">
+          📋 Copy
+        </button>
+      </label>
+      <textarea id="rawJsonOutput" rows="16" readonly placeholder="Scrape a profile to see the raw JSON output here…" style="font-family: 'Cascadia Code', 'Fira Code', monospace; font-size: 11px;"></textarea>
+    </div>
+    <div class="actions">
+      <button class="btn btn-secondary" id="btnDebugDom">
+        🔍 Debug DOM
+      </button>
+      <button class="btn btn-secondary" id="btnClearStorage">
+        🗑️ Clear Stored Data
+      </button>
+    </div>
+    <div class="form-group hidden" id="debugOutput">
+      <label>Debug Info</label>
+      <textarea id="debugText" rows="8" readonly style="font-family: 'Cascadia Code', 'Fira Code', monospace; font-size: 11px;"></textarea>
     </div>
   </section>
 

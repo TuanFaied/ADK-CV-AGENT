@@ -1,12 +1,18 @@
 import os
 import json
 import asyncio
+import logging
 from typing import Dict
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
 from .agents import cv_content_optimizer, latex_designer
 from .tools import get_local_template
+
+logger = logging.getLogger(__name__)
+
+MAX_RETRIES = 3
+BASE_DELAY = 20  # seconds
 
 async def run_adk_pipeline(student_details: dict, job_description: dict, template_name: str = "mteck_resume") -> dict:
     """Executes the optimized two-stage CV Generation pipeline using Google ADK.
@@ -36,22 +42,42 @@ async def run_adk_pipeline(student_details: dict, job_description: dict, templat
     optimizer_runner = Runner(agent=cv_content_optimizer, app_name=app_name, session_service=session_service)
     
     optimizer_prompt = f"""
-Please optimize the following student details to align with the job description.
+                        Please optimize the following student details to align with the job description.
 
-JOB DESCRIPTION:
-{json.dumps(job_description, indent=2)}
+                        JOB DESCRIPTION:
+                        {json.dumps(job_description, indent=2)}
 
-STUDENT DETAILS:
-{json.dumps(student_details, indent=2)}
-"""
+                        STUDENT DETAILS:
+                        {json.dumps(student_details, indent=2)}
+                        """
     
     print("Stage 1: Running Content Optimization...")
-    async for event in optimizer_runner.run_async(
-        user_id=user_id,
-        session_id=session_id,
-        new_message=types.Content(role="user", parts=[types.Part.from_text(text=optimizer_prompt)]),
-    ):
-        pass
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            # Create fresh session for each retry to avoid stale state
+            if attempt > 0:
+                session_service = InMemorySessionService()
+                await session_service.create_session(app_name=app_name, user_id=user_id, session_id=session_id)
+                optimizer_runner = Runner(agent=cv_content_optimizer, app_name=app_name, session_service=session_service)
+
+            async for event in optimizer_runner.run_async(
+                user_id=user_id,
+                session_id=session_id,
+                new_message=types.Content(role="user", parts=[types.Part.from_text(text=optimizer_prompt)]),
+            ):
+                pass
+            break  # Success — exit retry loop
+        except Exception as e:
+            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                if attempt < MAX_RETRIES:
+                    delay = BASE_DELAY * (2 ** attempt)
+                    logger.warning(f"Rate limited (attempt {attempt + 1}/{MAX_RETRIES + 1}). Retrying in {delay}s...")
+                    print(f"Rate limited. Retrying in {delay} seconds (attempt {attempt + 1})...")
+                    await asyncio.sleep(delay)
+                else:
+                    return {"status": "failed", "message": f"API rate limit exceeded after {MAX_RETRIES + 1} attempts. Please try again later or upgrade your API plan."}
+            else:
+                return {"status": "failed", "message": f"Content optimization failed: {str(e)}"}
         
     # Retrieve the structured output from state
     session = await session_service.get_session(app_name=app_name, user_id=user_id, session_id=session_id)
@@ -73,26 +99,45 @@ STUDENT DETAILS:
     designer_runner = Runner(agent=latex_designer, app_name=app_name, session_service=session_service)
     
     designer_prompt = f"""
-Take the optimized CV content JSON and inject it into the provided LaTeX template code.
+                        Take the optimized CV content JSON and inject it into the provided LaTeX template code.
 
-OPTIMIZED CV CONTENT JSON:
-{json.dumps(optimized_content, indent=2)}
+                        OPTIMIZED CV CONTENT JSON:
+                        {json.dumps(optimized_content, indent=2)}
 
-LATEX TEMPLATE CODE:
-{template_code}
-"""
+                        LATEX TEMPLATE CODE:
+                        {template_code}
+                        """
 
     print(f"Stage 2: Assembling CV using template '{template_name}'...")
     final_latex_response = ""
-    async for event in designer_runner.run_async(
-        user_id=user_id,
-        session_id=session_id,
-        new_message=types.Content(role="user", parts=[types.Part.from_text(text=designer_prompt)]),
-    ):
-        if event.content and event.content.parts:
-            for part in event.content.parts:
-                if part.text:
-                    final_latex_response += part.text
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            if attempt > 0:
+                session_service = InMemorySessionService()
+                await session_service.create_session(app_name=app_name, user_id=user_id, session_id=session_id)
+                designer_runner = Runner(agent=latex_designer, app_name=app_name, session_service=session_service)
+                final_latex_response = ""
+
+            async for event in designer_runner.run_async(
+                user_id=user_id,
+                session_id=session_id,
+                new_message=types.Content(role="user", parts=[types.Part.from_text(text=designer_prompt)]),
+            ):
+                if event.content and event.content.parts:
+                    for part in event.content.parts:
+                        if part.text:
+                            final_latex_response += part.text
+            break  # Success
+        except Exception as e:
+            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                if attempt < MAX_RETRIES:
+                    delay = BASE_DELAY * (2 ** attempt)
+                    print(f"Rate limited on Stage 2. Retrying in {delay} seconds (attempt {attempt + 1})...")
+                    await asyncio.sleep(delay)
+                else:
+                    return {"status": "failed", "message": f"API rate limit exceeded during LaTeX assembly after {MAX_RETRIES + 1} attempts."}
+            else:
+                return {"status": "failed", "message": f"LaTeX assembly failed: {str(e)}"}
                     
     return {"status": "success", "raw_response": final_latex_response}
 

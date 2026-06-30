@@ -12,6 +12,9 @@ load_dotenv()
 # Setup API Key for Gemini
 os.environ["GOOGLE_API_KEY"] = os.getenv("GEMINI_API_KEY", "")
 
+# Configurable model name via .env (default: gemini-2.5-flash for generous free tier)
+MODEL_NAME = os.getenv("MODEL_NAME", "gemini-2.5-flash")
+
 # ---------------------------------------------------------
 # Pydantic Schemas for Structured CV Content (Optimization)
 # ---------------------------------------------------------
@@ -86,7 +89,7 @@ class OptimizedCVContent(BaseModel):
 # Uses response_schema/output_schema to guarantee a clean structured output, saving massive tokens.
 cv_content_optimizer = Agent(
     name="cv_content_optimizer",
-    model="gemini-2.0-flash",
+    model=MODEL_NAME,
     instruction="""You are a Career Content Expert and Senior HR Analyst.
 Your goal is to optimize the student's profile content for the target job description and ensure high ATS compliance.
 Analyze the job description requirements and the student's details, and do the following:
@@ -104,7 +107,7 @@ Analyze the job description requirements and the student's details, and do the f
 # Takes the optimized JSON CV content and selected template code, and outputs final LaTeX code.
 latex_designer = Agent(
     name="latex_designer",
-    model="gemini-2.0-flash",
+    model=MODEL_NAME,
     instruction="""You are a LaTeX Template Specialist and CV Design Engineer with master-level LaTeX typesetting skills.
 Your task is to take the optimized CV content (in JSON format) and the selected template's LaTeX code, and generate a complete, finished LaTeX document.
 

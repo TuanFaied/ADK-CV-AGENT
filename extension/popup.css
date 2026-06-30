@@ -395,10 +395,16 @@ select {
   font-size: 11px;
   font-family: "Cascadia Code", "Fira Code", monospace;
   color: var(--text-secondary);
-  max-height: 100px;
+  max-height: 150px;
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;
+  line-height: 1.6;
+}
+
+.form-group label span {
+  color: var(--accent);
+  font-weight: 700;
 }
 
 /* ─── Footer ───────────────────────────────────────────────────── */
