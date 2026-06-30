@@ -2,10 +2,11 @@
  * Content Script - LinkedIn Profile & Job Description Scraper
  * Injected into LinkedIn pages to extract structured profile and job data.
  *
- * Strategy: Multi-layer extraction approach for resilience against DOM changes.
- *   1. Try JSON-LD / embedded structured data first (most stable)
- *   2. Fall back to multiple DOM selector patterns (broad + specific)
- *   3. Use text-based heuristics as last resort
+ * Strategy (v3 - fixed section matching):
+ *   1. Extract name/headline from page title + top card
+ *   2. Find sections by h2 text only (no broad class selectors)
+ *   3. Use startsWith matching to avoid false positives
+ *   4. Smart item text extraction with deduplication
  *
  * Communicates with popup.js via chrome.runtime.onMessage.
  */
@@ -17,7 +18,6 @@
 
   /** Safely get trimmed text from first matching CSS selector. */
   function getText(selectors, root = document, fallback = "") {
-    // Accept array of selectors to try in order
     const selectorList = Array.isArray(selectors) ? selectors : [selectors];
     for (const sel of selectorList) {
       try {
@@ -40,65 +40,50 @@
     return "unknown";
   }
 
-  // ─── JSON-LD Extraction (Most Stable) ───────────────────────────────
-
-  function extractJsonLd() {
-    const scripts = document.querySelectorAll('script[type="application/ld+json"]');
-    for (const script of scripts) {
-      try {
-        const data = JSON.parse(script.textContent);
-        if (data["@type"] === "Person" || data["@type"] === "ProfilePage") {
-          return data;
-        }
-        if (data.mainEntity && data.mainEntity["@type"] === "Person") {
-          return data.mainEntity;
-        }
-      } catch (_) { /* skip invalid JSON */ }
-    }
-    return null;
-  }
-
-  // ─── Profile Section Finder (Resilient) ─────────────────────────────
+  // ─── Section Finder (v3 - Fixed) ────────────────────────────────────
 
   /**
-   * Find a LinkedIn profile section by multiple strategies:
-   * 1. By element ID (e.g. #experience, #education)
-   * 2. By section header text content
-   * 3. By data attributes
+   * Find a LinkedIn profile section by its h2 header text.
+   * 
+   * CRITICAL FIX: Only matches h2 elements and .visually-hidden spans
+   * inside .pvs-header__title. Does NOT use broad [class*='header'] span
+   * which caused false positives (matching nav/upsell elements).
+   * 
+   * Uses startsWith matching to avoid "about" matching "Learn about X".
    */
-  function findSection(sectionId, headerTexts = []) {
-    // Strategy 1: Direct ID lookup
-    const byId = document.getElementById(sectionId);
-    if (byId) {
-      const section = byId.closest("section") || byId.parentElement?.closest("section");
-      if (section) return section;
-    }
-
-    // Strategy 2: Search by header text
-    const normalizedTexts = headerTexts.map(t => t.toLowerCase());
+  function findSection(headerTexts) {
+    const searchTerms = headerTexts.map(t => t.toLowerCase().trim());
     const allSections = document.querySelectorAll("section");
+    
+    // Score sections: prefer smaller/more specific sections
+    let bestMatch = null;
+    let bestSize = Infinity;
+
     for (const section of allSections) {
-      // Check visually-hidden headers
+      // Only check h2 elements and visually-hidden title spans
       const headers = section.querySelectorAll(
-        ".pvs-header__title .visually-hidden, .pv-profile-section__title, h2, [class*='header'] span"
+        ":scope > div h2, :scope > div .pvs-header__title .visually-hidden"
       );
+
       for (const h of headers) {
-        const text = h.innerText?.trim().toLowerCase();
-        if (text && normalizedTexts.some(t => text.includes(t))) {
-          return section;
+        const rawText = h.innerText?.trim();
+        if (!rawText) continue;
+        const text = rawText.toLowerCase();
+
+        // Check if header text STARTS WITH any of our search terms
+        const matches = searchTerms.some(term => text.startsWith(term));
+        if (matches) {
+          // Prefer the smallest matching section (most specific)
+          const size = section.innerHTML.length;
+          if (size < bestSize) {
+            bestMatch = section;
+            bestSize = size;
+          }
         }
       }
     }
 
-    // Strategy 3: Check aria-labels and data attributes
-    for (const section of allSections) {
-      const label = (section.getAttribute("aria-label") || "").toLowerCase();
-      if (normalizedTexts.some(t => label.includes(t))) {
-        return section;
-      }
-    }
-
-    return null;
+    return bestMatch;
   }
 
   /**
@@ -106,18 +91,36 @@
    */
   function getSectionItems(section) {
     if (!section) return [];
+
+    // Try specific LinkedIn list item selectors first
     const selectors = [
+      ":scope > div > div > ul > li",  // Direct children structure
       "li.artdeco-list__item",
       "li.pvs-list__paged-list-item",
       "li[class*='pvs-list__item']",
       "li[class*='artdeco-list']",
       ".pvs-entity",
-      "ul > li",
     ];
+
     for (const sel of selectors) {
-      const items = section.querySelectorAll(sel);
-      if (items.length > 0) return Array.from(items);
+      try {
+        const items = section.querySelectorAll(sel);
+        // Filter out deeply nested li (sub-items) - only get top-level items
+        if (items.length > 0) {
+          return Array.from(items).filter(item => {
+            // Skip items that are children of other matched items
+            const parentLi = item.parentElement?.closest("li.pvs-list__paged-list-item, li.artdeco-list__item");
+            // Only keep if no parent li exists within the same section
+            return !parentLi || !section.contains(parentLi) || parentLi === item;
+          });
+        }
+      } catch (_) { /* skip invalid selector */ }
     }
+
+    // Final fallback: any top-level li in the section
+    const allLi = section.querySelectorAll("ul > li");
+    if (allLi.length > 0) return Array.from(allLi);
+
     return [];
   }
 
@@ -127,30 +130,32 @@
    */
   function getItemTexts(item) {
     // Strategy 1: aria-hidden spans (LinkedIn's standard pattern)
-    let spans = item.querySelectorAll('span[aria-hidden="true"]');
+    let spans = item.querySelectorAll(':scope span[aria-hidden="true"]');
+
     if (spans.length === 0) {
       // Strategy 2: Specific class patterns
       spans = item.querySelectorAll(
-        ".t-bold span, .t-normal span, .display-flex span, .visually-hidden + span"
+        ":scope .t-bold span, :scope .t-normal span, :scope .display-flex span"
       );
     }
+
     if (spans.length === 0) {
-      // Strategy 3: All direct text spans
-      spans = item.querySelectorAll("span:not(.visually-hidden)");
+      // Strategy 3: All direct text spans (excluding hidden ones)
+      spans = item.querySelectorAll(":scope span:not(.visually-hidden)");
     }
 
     const texts = [];
     const seen = new Set();
     for (const span of spans) {
       const text = span.innerText?.trim();
-      // Filter out empty, duplicate, and "visually-hidden" class text
-      if (text && text.length > 0 && !seen.has(text) && !span.classList.contains("visually-hidden")) {
-        // Skip very short noise text like "·" or single chars
-        if (text.length > 1 || /[A-Za-z0-9]/.test(text)) {
-          seen.add(text);
-          texts.push(text);
-        }
-      }
+      if (!text || text.length === 0 || seen.has(text)) continue;
+      if (span.classList.contains("visually-hidden")) continue;
+      // Skip noise: single characters (except real content), "·" separators
+      if (text.length === 1 && !/[A-Za-z0-9]/.test(text)) continue;
+      // Skip "See more" / "Show" buttons
+      if (/^(see more|show|see less|see all)/i.test(text)) continue;
+      seen.add(text);
+      texts.push(text);
     }
     return texts;
   }
@@ -176,95 +181,121 @@
       languages: [],
       references: [],
       honors_awards: [],
-      _debug: { method: "dom", sectionsFound: [] },
+      _debug: { method: "dom-v3", sectionsFound: [], selectorHits: {} },
     };
 
-    // ─── Try JSON-LD first ───────────────────────────────────────
-    const jsonLd = extractJsonLd();
-    if (jsonLd) {
-      profile._debug.method = "json-ld+dom";
-      if (jsonLd.name) profile.name = jsonLd.name;
-      if (jsonLd.jobTitle) profile.headline = jsonLd.jobTitle;
-      if (jsonLd.address) {
-        profile.address = typeof jsonLd.address === "string"
-          ? jsonLd.address
-          : jsonLd.address.addressLocality || "";
+    // ─── Name ────────────────────────────────────────────────────
+    // Try DOM selectors first
+    profile.name = getText([
+      "h1.text-heading-xlarge",
+      ".text-heading-xlarge",
+      "h1.top-card-layout__title",
+      ".pv-top-card--list .text-heading-xlarge",
+      "[data-anonymize='person-name']",
+      "h1",
+    ]);
+
+    // Fallback: extract from page title ("Name - Title | LinkedIn" or "Name | LinkedIn")
+    if (!profile.name) {
+      const title = document.title || "";
+      const match = title.match(/^(.+?)(?:\s*[-–|]\s*|$)/);
+      if (match && match[1] && !match[1].toLowerCase().includes("linkedin")) {
+        profile.name = match[1].trim();
+        profile._debug.selectorHits.name = "document.title";
       }
     }
 
-    // ─── Name (DOM fallbacks) ────────────────────────────────────
+    // Fallback: scan top sections for the name in h2
     if (!profile.name) {
-      profile.name = getText([
-        "h1.text-heading-xlarge",
-        ".text-heading-xlarge",
-        "h1.top-card-layout__title",
-        ".pv-top-card--list .text-heading-xlarge",
-        "[data-anonymize='person-name']",
-        "h1",
-      ]);
+      const sections = document.querySelectorAll("section");
+      for (const section of sections) {
+        const h2 = section.querySelector("h2");
+        if (h2) {
+          const text = h2.innerText?.trim();
+          // A name should be 2-5 words, no special chars
+          if (text && text.split(/\s+/).length >= 2 && text.split(/\s+/).length <= 6 && !/[0-9@#$]/.test(text)) {
+            // Skip known non-name headers
+            if (!/^(about|experience|education|skills|projects|activity|analytics|suggested|interests|people)/i.test(text)) {
+              profile.name = text;
+              profile._debug.selectorHits.name = "h2-scan";
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (profile.name) {
+      profile._debug.selectorHits.name = profile._debug.selectorHits.name || "dom-selector";
     }
 
     // ─── Headline ────────────────────────────────────────────────
+    profile.headline = getText([
+      ".text-body-medium.break-words",
+      ".top-card-layout__headline",
+      ".pv-top-card--list .text-body-medium",
+      "[data-anonymize='headline']",
+    ]);
+
+    // Fallback: extract from page title ("Name - Headline | LinkedIn")
     if (!profile.headline) {
-      profile.headline = getText([
-        ".text-body-medium.break-words",
-        ".top-card-layout__headline",
-        ".pv-top-card--list .text-body-medium",
-        "[data-anonymize='headline']",
-      ]);
+      const title = document.title || "";
+      const parts = title.split(/\s*[-–|]\s*/);
+      if (parts.length >= 2 && !parts[1].toLowerCase().includes("linkedin")) {
+        profile.headline = parts[1].trim();
+        profile._debug.selectorHits.headline = "document.title";
+      }
     }
 
     // ─── Location / Address ──────────────────────────────────────
-    if (!profile.address) {
-      profile.address = getText([
-        ".text-body-small.inline.t-black--light.break-words",
-        ".pv-top-card--list .text-body-small.inline",
-        ".top-card__subline-item",
-        "[data-anonymize='location']",
-        "span.t-black--light.break-words",
-      ]);
-    }
+    profile.address = getText([
+      ".text-body-small.inline.t-black--light.break-words",
+      ".pv-top-card--list .text-body-small.inline",
+      ".top-card__subline-item",
+      "[data-anonymize='location']",
+      "span.t-black--light.break-words",
+    ]);
 
     // ─── About / Summary ─────────────────────────────────────────
-    profile.summary = scrapeAbout();
+    profile.summary = scrapeAbout(profile._debug);
 
     // ─── Experience ──────────────────────────────────────────────
-    const expSection = findSection("experience", ["experience"]);
+    const expSection = findSection(["experience"]);
     if (expSection) {
       profile._debug.sectionsFound.push("experience");
       profile.experience = scrapeExperience(expSection);
     }
 
     // ─── Education ───────────────────────────────────────────────
-    const eduSection = findSection("education", ["education"]);
+    const eduSection = findSection(["education"]);
     if (eduSection) {
       profile._debug.sectionsFound.push("education");
       profile.education = scrapeEducation(eduSection);
     }
 
     // ─── Skills ──────────────────────────────────────────────────
-    const skillsSection = findSection("skills", ["skills"]);
+    const skillsSection = findSection(["skills"]);
     if (skillsSection) {
       profile._debug.sectionsFound.push("skills");
       profile.technicalSkills = scrapeSkills(skillsSection);
     }
 
     // ─── Certifications ──────────────────────────────────────────
-    const certSection = findSection("licenses_and_certifications", ["licenses", "certifications"]);
+    const certSection = findSection(["licenses", "certifications"]);
     if (certSection) {
       profile._debug.sectionsFound.push("certifications");
       profile.certifications = scrapeGenericList(certSection, ["title", "organization", "date"]);
     }
 
     // ─── Volunteer ───────────────────────────────────────────────
-    const volSection = findSection("volunteering_experience", ["volunteer"]);
+    const volSection = findSection(["volunteer"]);
     if (volSection) {
       profile._debug.sectionsFound.push("volunteer");
       profile.volunteer = scrapeGenericList(volSection, ["title", "organization", "duration", "description"]);
     }
 
     // ─── Languages ───────────────────────────────────────────────
-    const langSection = findSection("languages", ["languages"]);
+    const langSection = findSection(["languages"]);
     if (langSection) {
       profile._debug.sectionsFound.push("languages");
       const items = getSectionItems(langSection);
@@ -275,14 +306,14 @@
     }
 
     // ─── Projects ────────────────────────────────────────────────
-    const projSection = findSection("projects", ["projects"]);
+    const projSection = findSection(["projects"]);
     if (projSection) {
       profile._debug.sectionsFound.push("projects");
       profile.projects = scrapeGenericList(projSection, ["title", "description", "duration"]);
     }
 
     // ─── Honors & Awards ─────────────────────────────────────────
-    const awardsSection = findSection("honors_and_awards", ["honors", "awards"]);
+    const awardsSection = findSection(["honors", "awards"]);
     if (awardsSection) {
       profile._debug.sectionsFound.push("honors_awards");
       profile.honors_awards = scrapeGenericList(awardsSection, ["title", "organization", "date"]);
@@ -293,32 +324,61 @@
 
   // ─── Section-Specific Scrapers ─────────────────────────────────────
 
-  function scrapeAbout() {
-    // Strategy 1: Find section by ID
-    const aboutSection = findSection("about", ["about"]);
-    if (aboutSection) {
-      // Look for the main text content
-      const contentSelectors = [
-        ".inline-show-more-text",
-        ".display-flex.full-width span[aria-hidden='true']",
-        ".pv-shared-text-with-see-more span[aria-hidden='true']",
-        ".pvs-list__outer-container span[aria-hidden='true']",
-        ".full-width span:not(.visually-hidden)",
-      ];
-      for (const sel of contentSelectors) {
-        const el = aboutSection.querySelector(sel);
-        if (el && el.innerText.trim().length > 20) {
-          return el.innerText.trim();
+  function scrapeAbout(debug) {
+    const aboutSection = findSection(["about"]);
+    if (!aboutSection) return "";
+    debug.sectionsFound.push("about");
+
+    // Try specific content selectors
+    const contentSelectors = [
+      ".inline-show-more-text",
+      ".pv-shared-text-with-see-more span[aria-hidden='true']",
+      ".display-flex.full-width span[aria-hidden='true']",
+      ".pvs-list__outer-container span[aria-hidden='true']",
+    ];
+
+    for (const sel of contentSelectors) {
+      const el = aboutSection.querySelector(sel);
+      if (el) {
+        const text = el.innerText.trim();
+        // Must be substantial text (not just a button label)
+        if (text.length > 30) {
+          debug.selectorHits.about = sel;
+          return text;
         }
       }
-      // Last resort: get all text from the section that isn't the header
-      const allText = aboutSection.innerText.trim();
-      const lines = allText.split("\n").filter(l => l.trim().length > 0);
-      // Skip the first line (it's usually the section header "About")
-      if (lines.length > 1) {
-        return lines.slice(1).join("\n").trim();
-      }
     }
+
+    // Fallback: get all spans with aria-hidden in the section
+    const spans = aboutSection.querySelectorAll('span[aria-hidden="true"]');
+    const texts = [];
+    for (const span of spans) {
+      const t = span.innerText?.trim();
+      if (t && t.length > 20) texts.push(t);
+    }
+    if (texts.length > 0) {
+      debug.selectorHits.about = "aria-hidden-spans";
+      return texts.join("\n");
+    }
+
+    // Last fallback: section text MINUS the header
+    const h2 = aboutSection.querySelector("h2");
+    const headerText = h2?.innerText?.trim() || "";
+    let fullText = aboutSection.innerText.trim();
+    // Remove the header text from the beginning
+    if (headerText && fullText.startsWith(headerText)) {
+      fullText = fullText.substring(headerText.length).trim();
+    }
+    // Limit to first 1000 chars to avoid dumping entire page
+    if (fullText.length > 1000) {
+      fullText = fullText.substring(0, 1000) + "…";
+    }
+    // Only use if it looks like real about content (not nav/noise)
+    if (fullText.length > 30 && fullText.length < 3000) {
+      debug.selectorHits.about = "section-text-fallback";
+      return fullText;
+    }
+
     return "";
   }
 
@@ -330,14 +390,12 @@
       const texts = getItemTexts(item);
       if (texts.length === 0) continue;
 
-      // LinkedIn experience can be structured in different ways:
-      // Pattern A (single role): [Title, Company, Duration, Location, Description...]
-      // Pattern B (multi-role at company): [Company, then nested roles]
-
       // Check if this item has nested sub-items (multi-role at same company)
-      const nestedItems = item.querySelectorAll("li.pvs-list__paged-list-item, li[class*='pvs-list__item']");
+      const nestedUl = item.querySelector(":scope > div ul");
+      const nestedItems = nestedUl ? nestedUl.querySelectorAll(":scope > li") : [];
+
       if (nestedItems.length > 1) {
-        // Multi-role: first text is company name
+        // Multi-role: first text is typically the company name
         const company = texts[0] || "";
         for (const nested of nestedItems) {
           const nestedTexts = getItemTexts(nested);
@@ -382,9 +440,10 @@
 
     for (const item of items) {
       const texts = getItemTexts(item);
-      // The first text in each skill item is usually the skill name
       if (texts[0] && texts[0].length < 80 && !texts[0].match(/^\d/)) {
         const skill = texts[0].trim();
+        // Skip noise like endorsement counts, "Show all" buttons
+        if (/^(show|see|\d+ endorsement)/i.test(skill)) continue;
         if (!seen.has(skill.toLowerCase())) {
           seen.add(skill.toLowerCase());
           skills.push(skill);
@@ -392,12 +451,12 @@
       }
     }
 
-    // If section-based extraction failed, try a broader approach
+    // Fallback: broader span scan within the section
     if (skills.length === 0) {
       const allSpans = section.querySelectorAll('span[aria-hidden="true"]');
       for (const span of allSpans) {
         const text = span.innerText?.trim();
-        if (text && text.length > 1 && text.length < 60 && !text.match(/^\d/) && !text.includes("endorsement")) {
+        if (text && text.length > 1 && text.length < 60 && !text.match(/^\d/) && !/endorsement|show|see/i.test(text)) {
           const lower = text.toLowerCase();
           if (!seen.has(lower)) {
             seen.add(lower);
@@ -420,44 +479,36 @@
       });
       return obj;
     }).filter(item => {
-      // Keep items that have at least one non-empty field
       return Object.values(item).some(v => v && v.length > 0);
     });
   }
 
   // ─── Text Analysis Helpers ─────────────────────────────────────────
 
-  /** Find a duration string (contains dates like "Jan 2020 - Present") in text array. */
+  /** Find a duration string in text array. */
   function findDuration(texts) {
-    const datePattern = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|january|february|march|april|june|july|august|september|october|november|december|\d{4})\b/i;
     const durationPattern = /\d{4}\s*[-–—]\s*(present|\d{4}|current)/i;
     const monthYearPattern = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d{4}/i;
+    const timeSpanPattern = /\d+\s*(yr|year|mo|month|week)/i;
 
     for (const text of texts) {
-      if (durationPattern.test(text) || (monthYearPattern.test(text) && text.includes("-"))) {
-        return text;
-      }
+      if (durationPattern.test(text)) return text;
+      if (monthYearPattern.test(text) && /[-–—]/.test(text)) return text;
     }
-    // Also check for standalone duration like "1 yr 3 mos" or "2 years"
     for (const text of texts) {
-      if (/\d+\s*(yr|year|mo|month|week)/i.test(text)) {
-        return text;
-      }
+      if (timeSpanPattern.test(text)) return text;
     }
     return "";
   }
 
   /** Extract description text (longer entries that aren't titles/durations). */
   function extractDescription(texts) {
-    const descriptions = texts.filter(t => {
-      // Skip short entries (likely titles, companies, durations)
+    return texts.filter(t => {
       if (t.length < 30) return false;
-      // Skip date-like entries
       if (/^\d{4}\s*[-–]/.test(t)) return false;
       if (/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(t)) return false;
       return true;
-    });
-    return descriptions.join(". ");
+    }).join(". ");
   }
 
   // ─── Job Description Scraping ──────────────────────────────────────
@@ -471,7 +522,6 @@
       "Key Responsibilities": [],
     };
 
-    // Job title — try multiple selectors
     job.Position = getText([
       ".job-details-jobs-unified-top-card__job-title h1",
       ".job-details-jobs-unified-top-card__job-title a",
@@ -482,31 +532,25 @@
       "h1",
     ]);
 
-    // Company name
     job.Company = getText([
       ".job-details-jobs-unified-top-card__company-name a",
       ".job-details-jobs-unified-top-card__company-name",
       ".jobs-unified-top-card__company-name a",
       ".topcard__org-name-link",
-      "[data-anonymize='company-name']",
     ]);
 
-    // Location
     job.Location = getText([
       ".job-details-jobs-unified-top-card__bullet",
       ".jobs-unified-top-card__bullet",
       ".topcard__flavor--bullet",
-      ".job-details-jobs-unified-top-card__primary-description-container .tvm__text",
     ]);
 
-    // Full job description text
     const descSelectors = [
       ".jobs-description__content .jobs-box__html-content",
       ".jobs-description-content__text",
       ".jobs-description__content",
       "#job-details",
       ".description__text",
-      "[class*='jobs-description']",
     ];
 
     let descriptionEl = null;
@@ -517,15 +561,12 @@
     }
 
     if (descriptionEl) {
-      const fullText = descriptionEl.innerText.trim();
-      job["About The Role"] = fullText;
-
-      // Try to extract bullet points as Key Responsibilities
+      job["About The Role"] = descriptionEl.innerText.trim();
       const bullets = descriptionEl.querySelectorAll("li");
       if (bullets.length > 0) {
         job["Key Responsibilities"] = Array.from(bullets)
-          .map((li) => li.innerText.trim())
-          .filter((t) => t.length > 10);
+          .map(li => li.innerText.trim())
+          .filter(t => t.length > 10);
       }
     }
 
@@ -552,22 +593,25 @@
     } else if (request.action === "getPageType") {
       sendResponse({ pageType: getPageType() });
     } else if (request.action === "debugDom") {
-      // Debug helper: return info about what sections are found
       try {
         const debug = {
           url: window.location.href,
           pageType: getPageType(),
-          hasJsonLd: !!extractJsonLd(),
-          sectionIds: [],
-          sectionHeaders: [],
+          pageTitle: document.title,
           h1Text: document.querySelector("h1")?.innerText?.trim() || "",
+          sectionCount: document.querySelectorAll("section").length,
+          sectionHeaders: [],
+          sectionSizes: [],
         };
 
-        document.querySelectorAll("section").forEach(section => {
-          const id = section.querySelector("[id]");
-          if (id) debug.sectionIds.push(id.id);
-          const header = section.querySelector("h2, .pvs-header__title .visually-hidden");
-          if (header) debug.sectionHeaders.push(header.innerText?.trim());
+        document.querySelectorAll("section").forEach((section, idx) => {
+          // Only check direct-descendant h2s to avoid matching nested section headers
+          const h2 = section.querySelector(":scope > div h2, h2");
+          const headerText = h2?.innerText?.trim() || "";
+          const size = section.innerHTML.length;
+          if (headerText) {
+            debug.sectionHeaders.push(`[${idx}] "${headerText}" (${size} chars)`);
+          }
         });
 
         sendResponse({ success: true, data: debug });
@@ -575,6 +619,6 @@
         sendResponse({ success: false, error: err.message });
       }
     }
-    return true; // Keep message channel open for async response
+    return true;
   });
 })();
