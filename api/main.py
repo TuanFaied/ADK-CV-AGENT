@@ -173,3 +173,7 @@ async def generate_and_compile(request: CVRequest):
             "pdf_base64": None,
             "compile_error": str(e)
         }
+
+
+
+

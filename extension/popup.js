@@ -53,6 +53,7 @@
     rawJsonOutput: $("#rawJsonOutput"),
     btnCopyJson: $("#btnCopyJson"),
     btnDebugDom: $("#btnDebugDom"),
+    btnDebugItems: $("#btnDebugItems"),
     btnClearStorage: $("#btnClearStorage"),
     debugOutput: $("#debugOutput"),
     debugText: $("#debugText"),
@@ -132,13 +133,14 @@
     // Raw JSON tab
     els.btnCopyJson.addEventListener("click", handleCopyJson);
     els.btnDebugDom.addEventListener("click", handleDebugDom);
+    els.btnDebugItems.addEventListener("click", handleDebugItems);
     els.btnClearStorage.addEventListener("click", handleClearStorage);
   }
 
   // ─── Profile Scraping ──────────────────────────────────────────
   function handleScrapeProfile() {
     els.btnScrapeProfile.disabled = true;
-    setStatus("info", "⏳", "Scraping profile…");
+    setStatus("info", "⏳", "Scrolling page to load all sections (~20s)…");
 
     getActiveTab((tab) => {
       if (!tab?.id) {
@@ -151,7 +153,7 @@
       chrome.tabs.sendMessage(tab.id, { action: "scrapeProfile" }, (resp) => {
         if (chrome.runtime.lastError) {
           // Content script might not be loaded - try injecting it
-          setStatus("info", "⏳", "Injecting scraper script…");
+          setStatus("info", "⏳", "Injecting scraper (please wait, scrolling to trigger lazy sections)…");
           chrome.scripting.executeScript(
             { target: { tabId: tab.id }, files: ["content.js"] },
             () => {
@@ -207,6 +209,8 @@
     document.querySelector('[data-tab="profile"]').classList.add("active");
     $("#tab-profile").classList.add("active");
   }
+
+
 
   // ─── Job Description Capture ───────────────────────────────────
   function handleCaptureJob() {
@@ -372,6 +376,44 @@
           els.debugText.value = JSON.stringify(resp.data, null, 2);
         } else {
           els.debugText.value = `Debug failed: ${resp?.error || "Unknown error"}`;
+        }
+      });
+    });
+  }
+
+  function handleDebugItems() {
+    getActiveTab((tab) => {
+      if (!tab?.id) {
+        els.debugOutput.classList.remove("hidden");
+        els.debugText.value = "No active tab found.";
+        return;
+      }
+      chrome.tabs.sendMessage(tab.id, { action: "debugItems" }, (resp) => {
+        els.debugOutput.classList.remove("hidden");
+        if (chrome.runtime.lastError) {
+          // Content script might not be loaded — inject it first
+          chrome.scripting.executeScript(
+            { target: { tabId: tab.id }, files: ["content.js"] },
+            () => {
+              if (chrome.runtime.lastError) {
+                els.debugText.value = `Cannot inject: ${chrome.runtime.lastError.message}`;
+                return;
+              }
+              setTimeout(() => {
+                chrome.tabs.sendMessage(tab.id, { action: "debugItems" }, (r2) => {
+                  els.debugText.value = r2?.success
+                    ? JSON.stringify(r2.data, null, 2)
+                    : `Error: ${r2?.error || "Unknown"}`;
+                });
+              }, 500);
+            }
+          );
+          return;
+        }
+        if (resp?.success) {
+          els.debugText.value = JSON.stringify(resp.data, null, 2);
+        } else {
+          els.debugText.value = `Debug Items failed: ${resp?.error || "Unknown error"}`;
         }
       });
     });

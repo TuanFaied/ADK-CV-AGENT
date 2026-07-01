@@ -40,40 +40,74 @@
     return "unknown";
   }
 
+  /**
+   * Programmatically scroll the page to trigger LinkedIn's lazy-loading.
+   * Scrolls ALL possible containers (window, body, main, scaffold) slowly
+   * to give LinkedIn's AJAX time to fetch and render each section.
+   * Does NOT scroll back to top — caller scrolls back after scraping.
+   */
+  async function autoScroll(step = 700, delay = 280) {
+    // Collect every plausible scrollable container
+    const extraTargets = [
+      document.querySelector("main"),
+      document.querySelector(".scaffold-layout__main"),
+      document.querySelector("[class*='scaffold-layout__main']"),
+      document.querySelector(".application-outlet"),
+      document.querySelector("[class*='application-outlet']"),
+      document.body,
+      document.documentElement,
+      document.scrollingElement,
+    ].filter(Boolean);
+
+    const pageHeight = Math.max(
+      document.body.scrollHeight,
+      document.documentElement.scrollHeight
+    );
+
+    for (let pos = 0; pos <= pageHeight + step; pos += step) {
+      // Scroll window
+      window.scrollTo(0, pos);
+      // Also set scrollTop on every container
+      for (const t of extraTargets) {
+        try { t.scrollTop = pos; } catch (_) {}
+      }
+      // Dispatch scroll events to trigger Intersection Observers
+      document.dispatchEvent(new Event("scroll", { bubbles: true }));
+      window.dispatchEvent(new Event("scroll", { bubbles: true }));
+
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+
+    // Wait extra time for AJAX responses and React re-renders
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+
   // ─── Section Finder (v3 - Fixed) ────────────────────────────────────
 
   /**
    * Find a LinkedIn profile section by its h2 header text.
-   * 
-   * CRITICAL FIX: Only matches h2 elements and .visually-hidden spans
-   * inside .pvs-header__title. Does NOT use broad [class*='header'] span
-   * which caused false positives (matching nav/upsell elements).
-   * 
-   * Uses startsWith matching to avoid "about" matching "Learn about X".
+   * Uses broad `:scope h2` to handle all LinkedIn DOM structures.
+   * Uses startsWith matching and prefers the smallest matching section.
    */
   function findSection(headerTexts) {
     const searchTerms = headerTexts.map(t => t.toLowerCase().trim());
     const allSections = document.querySelectorAll("section");
-    
-    // Score sections: prefer smaller/more specific sections
+
     let bestMatch = null;
     let bestSize = Infinity;
 
     for (const section of allSections) {
-      // Only check h2 elements and visually-hidden title spans
-      const headers = section.querySelectorAll(
-        ":scope > div h2, :scope > div .pvs-header__title .visually-hidden"
-      );
+      // Broad: match ANY h2 inside the section (covers all LinkedIn DOM variants)
+      const headers = section.querySelectorAll("h2");
 
       for (const h of headers) {
-        const rawText = h.innerText?.trim();
+        const rawText = (h.innerText || h.textContent || "").trim();
         if (!rawText) continue;
-        const text = rawText.toLowerCase();
+        // Deduplicate repeated text (e.g. "Experience\nExperience" from aria spans)
+        const text = [...new Set(rawText.toLowerCase().split("\n").map(s => s.trim()).filter(Boolean))].join(" ");
 
-        // Check if header text STARTS WITH any of our search terms
         const matches = searchTerms.some(term => text.startsWith(term));
         if (matches) {
-          // Prefer the smallest matching section (most specific)
           const size = section.innerHTML.length;
           if (size < bestSize) {
             bestMatch = section;
@@ -87,76 +121,83 @@
   }
 
   /**
-   * Get list items from a section. Tries multiple item selector patterns.
+   * Get top-level list items from a LinkedIn profile section.
+   * LinkedIn renders items as <li> children of the first <ul> in the section.
+   * We find that ul and return its direct <li> children.
    */
   function getSectionItems(section) {
     if (!section) return [];
 
-    // Try specific LinkedIn list item selectors first
-    const selectors = [
-      ":scope > div > div > ul > li",  // Direct children structure
+    // Strategy 1: Find the first meaningful ul and return its direct li children.
+    // This is LinkedIn's standard rendering for all profile sections.
+    const allUls = section.querySelectorAll("ul");
+    for (const ul of allUls) {
+      const lis = Array.from(ul.children).filter(el => el.tagName === "LI");
+      if (lis.length > 0) {
+        // Make sure this ul is a real content list (not a nav/sub-menu)
+        // by checking the li count is reasonable
+        if (lis.length >= 1 && lis.length <= 50) {
+          return lis;
+        }
+      }
+    }
+
+    // Strategy 2: Direct class-based selectors as fallback
+    const classSelectors = [
       "li.artdeco-list__item",
       "li.pvs-list__paged-list-item",
       "li[class*='pvs-list__item']",
       "li[class*='artdeco-list']",
-      ".pvs-entity",
     ];
-
-    for (const sel of selectors) {
+    for (const sel of classSelectors) {
       try {
         const items = section.querySelectorAll(sel);
-        // Filter out deeply nested li (sub-items) - only get top-level items
-        if (items.length > 0) {
-          return Array.from(items).filter(item => {
-            // Skip items that are children of other matched items
-            const parentLi = item.parentElement?.closest("li.pvs-list__paged-list-item, li.artdeco-list__item");
-            // Only keep if no parent li exists within the same section
-            return !parentLi || !section.contains(parentLi) || parentLi === item;
-          });
-        }
+        if (items.length > 0) return Array.from(items);
       } catch (_) { /* skip invalid selector */ }
     }
-
-    // Final fallback: any top-level li in the section
-    const allLi = section.querySelectorAll("ul > li");
-    if (allLi.length > 0) return Array.from(allLi);
 
     return [];
   }
 
   /**
-   * Extract visible text spans from a list item.
-   * LinkedIn uses span[aria-hidden="true"] for the visible copy.
+   * Extract visible text lines from a list item.
+   * LinkedIn uses span[aria-hidden="true"] for visible text and
+   * span.visually-hidden for screen-reader-only text.
+   * We collect aria-hidden spans, deduplicate, and filter noise.
    */
   function getItemTexts(item) {
-    // Strategy 1: aria-hidden spans (LinkedIn's standard pattern)
-    let spans = item.querySelectorAll(':scope span[aria-hidden="true"]');
+    // Primary: aria-hidden spans — these are the visible text nodes LinkedIn renders
+    const ariaSpans = Array.from(item.querySelectorAll('span[aria-hidden="true"]'));
 
-    if (spans.length === 0) {
-      // Strategy 2: Specific class patterns
-      spans = item.querySelectorAll(
-        ":scope .t-bold span, :scope .t-normal span, :scope .display-flex span"
-      );
-    }
-
-    if (spans.length === 0) {
-      // Strategy 3: All direct text spans (excluding hidden ones)
-      spans = item.querySelectorAll(":scope span:not(.visually-hidden)");
-    }
-
+    // Collect unique text values in DOM order
     const texts = [];
     const seen = new Set();
-    for (const span of spans) {
+
+    for (const span of ariaSpans) {
       const text = span.innerText?.trim();
-      if (!text || text.length === 0 || seen.has(text)) continue;
-      if (span.classList.contains("visually-hidden")) continue;
-      // Skip noise: single characters (except real content), "·" separators
+      if (!text || seen.has(text)) continue;
+      // Skip single non-alphanumeric characters (dots, bullets, separators)
       if (text.length === 1 && !/[A-Za-z0-9]/.test(text)) continue;
-      // Skip "See more" / "Show" buttons
-      if (/^(see more|show|see less|see all)/i.test(text)) continue;
+      // Skip UI button text
+      if (/^(see more|show all|see less|see all|show less)$/i.test(text)) continue;
       seen.add(text);
       texts.push(text);
     }
+
+    // Fallback: if no aria-hidden spans found, try innerText of the whole item
+    // and split by newlines
+    if (texts.length === 0) {
+      const rawLines = (item.innerText || "").split("\n")
+        .map(l => l.trim())
+        .filter(l => l.length > 0);
+      for (const line of rawLines) {
+        if (!seen.has(line) && !/^(see more|show|·)$/i.test(line)) {
+          seen.add(line);
+          texts.push(line);
+        }
+      }
+    }
+
     return texts;
   }
 
@@ -391,8 +432,13 @@
       if (texts.length === 0) continue;
 
       // Check if this item has nested sub-items (multi-role at same company)
-      const nestedUl = item.querySelector(":scope > div ul");
-      const nestedItems = nestedUl ? nestedUl.querySelectorAll(":scope > li") : [];
+      // LinkedIn renders multiple roles at one company as a nested <ul> inside the li
+      const nestedUls = item.querySelectorAll("ul");
+      let nestedItems = [];
+      for (const nul of nestedUls) {
+        const nlis = Array.from(nul.children).filter(el => el.tagName === "LI");
+        if (nlis.length > 1) { nestedItems = nlis; break; }
+      }
 
       if (nestedItems.length > 1) {
         // Multi-role: first text is typically the company name
@@ -409,12 +455,12 @@
           }
         }
       } else {
-        // Single role
+        // Single role — texts[0]=title, texts[1]=company, remaining=duration+description
         results.push({
           title: texts[0] || "",
           company: texts[1] || "",
-          duration: findDuration(texts) || "",
-          description: extractDescription(texts) || "",
+          duration: findDuration(texts.slice(2)) || findDuration(texts) || "",
+          description: extractDescription(texts.slice(2)) || "",
         });
       }
     }
@@ -425,10 +471,11 @@
     const items = getSectionItems(section);
     return items.map(item => {
       const texts = getItemTexts(item);
+      // texts[0] = institution name, texts[1] = degree, remaining = duration/grade
       return {
         institution: texts[0] || "",
-        degree: texts[1] || texts[0] || "",
-        duration: findDuration(texts) || "",
+        degree: texts[1] || "",
+        duration: findDuration(texts.slice(2)) || findDuration(texts) || "",
       };
     }).filter(e => e.institution);
   }
@@ -475,7 +522,12 @@
       const texts = getItemTexts(item);
       const obj = {};
       fieldNames.forEach((field, i) => {
-        obj[field] = texts[i] || "";
+        // For certifications: title=texts[0], organization=texts[1], date=findDuration or texts[2]
+        if (field === "date") {
+          obj[field] = findDuration(texts) || texts[i] || "";
+        } else {
+          obj[field] = texts[i] || "";
+        }
       });
       return obj;
     }).filter(item => {
@@ -577,12 +629,19 @@
 
   chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     if (request.action === "scrapeProfile") {
-      try {
-        const data = scrapeProfile();
-        sendResponse({ success: true, data, pageType: "profile" });
-      } catch (err) {
-        sendResponse({ success: false, error: err.message, stack: err.stack });
-      }
+      (async () => {
+        try {
+          // Scroll page slowly to trigger LinkedIn's lazy-loading AJAX
+          await autoScroll();
+          const data = scrapeProfile();
+          // Scroll back to top AFTER scraping so user's view is restored
+          window.scrollTo(0, 0);
+          sendResponse({ success: true, data, pageType: "profile" });
+        } catch (err) {
+          sendResponse({ success: false, error: err.message, stack: err.stack });
+        }
+      })();
+      return true; // Keep message channel open for async response
     } else if (request.action === "scrapeJob") {
       try {
         const data = scrapeJobDescription();
@@ -618,6 +677,36 @@
       } catch (err) {
         sendResponse({ success: false, error: err.message });
       }
+    } else if (request.action === "debugItems") {
+      // Auto-scroll first, then dump raw item texts from each section
+      (async () => {
+        try {
+          await autoScroll();
+          const sectionNames = ["experience", "education", "skills", "licenses", "projects"];
+          const result = {};
+          for (const name of sectionNames) {
+            const sec = findSection([name]);
+            if (sec) {
+              const items = getSectionItems(sec);
+              result[name] = {
+                itemCount: items.length,
+                items: items.slice(0, 5).map((item, i) => ({
+                  index: i,
+                  texts: getItemTexts(item),
+                  html: item.innerHTML.substring(0, 600),
+                })),
+              };
+            } else {
+              result[name] = { itemCount: 0, items: [], note: "section not found" };
+            }
+          }
+          window.scrollTo(0, 0);
+          sendResponse({ success: true, data: result });
+        } catch (err) {
+          sendResponse({ success: false, error: err.message });
+        }
+      })();
+      return true;
     }
     return true;
   });
