@@ -41,46 +41,81 @@
   }
 
   /**
-   * Programmatically scroll the page to trigger LinkedIn's lazy-loading.
-   * Scrolls ALL possible containers (window, body, main, scaffold) slowly
-   * to give LinkedIn's AJAX time to fetch and render each section.
-   * Does NOT scroll back to top — caller scrolls back after scraping.
+   * Scroll the page using scrollIntoView() on each section/heading.
+   * This works regardless of which container LinkedIn uses as the scroll parent,
+   * and correctly fires Intersection Observers that trigger lazy-loading.
    */
-  async function autoScroll(step = 700, delay = 280) {
-    // Collect every plausible scrollable container
-    const extraTargets = [
-      document.querySelector("main"),
-      document.querySelector(".scaffold-layout__main"),
-      document.querySelector("[class*='scaffold-layout__main']"),
-      document.querySelector(".application-outlet"),
-      document.querySelector("[class*='application-outlet']"),
-      document.body,
-      document.documentElement,
-      document.scrollingElement,
-    ].filter(Boolean);
+  async function autoScroll() {
+    // If we're inside a details modal/page, we often need to scroll the window itself,
+    // or a specific scroller div (like the main window) down.
+    const scrollStep = 800;
+    const scrollDelay = 400; // Give React time to fetch data
+    let currentScroll = 0;
+    let maxScrollAttempts = 75; // ~30 seconds max scroll (75 * 400ms = 30s)
 
-    const pageHeight = Math.max(
-      document.body.scrollHeight,
-      document.documentElement.scrollHeight
-    );
-
-    for (let pos = 0; pos <= pageHeight + step; pos += step) {
-      // Scroll window
-      window.scrollTo(0, pos);
-      // Also set scrollTop on every container
-      for (const t of extraTargets) {
-        try { t.scrollTop = pos; } catch (_) {}
+    for (let i = 0; i < maxScrollAttempts; i++) {
+      window.scrollTo(0, currentScroll);
+      currentScroll += scrollStep;
+      
+      // Also scroll any modal/dialog boxes if they exist
+      const modals = document.querySelectorAll('.artdeco-modal__content, .scaffold-layout__main, .scaffold-layout__list, [data-component-type="LazyColumn"], main');
+      for (const m of modals) {
+        m.scrollTop += scrollStep;
       }
-      // Dispatch scroll events to trigger Intersection Observers
-      document.dispatchEvent(new Event("scroll", { bubbles: true }));
-      window.dispatchEvent(new Event("scroll", { bubbles: true }));
-
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      
+      await new Promise((r) => setTimeout(r, scrollDelay));
+      
+      // Check if we've hit the bottom of the body
+      if (document.body.scrollHeight <= currentScroll) {
+        // Wait a bit to see if new content loads
+        await new Promise((r) => setTimeout(r, 1500));
+        if (document.body.scrollHeight <= currentScroll) break; // really at bottom
+      }
     }
 
-    // Wait extra time for AJAX responses and React re-renders
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    // Scroll back to the top before collecting data to ensure DOM is correctly positioned
+    window.scrollTo(0, 0);
+    const modalsToTop = document.querySelectorAll('.artdeco-modal__content, .scaffold-layout__main, .scaffold-layout__list, [data-component-type="LazyColumn"], main');
+    for (const m of modalsToTop) {
+      m.scrollTop = 0;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+
+    // Secondary strategy: Collect all elements that act as scroll anchors
+    const anchors = Array.from(new Set([
+      ...document.querySelectorAll("section"),
+      ...document.querySelectorAll("h2"),
+      ...document.querySelectorAll("main"),
+      ...document.querySelectorAll("[data-view-name]"),
+      ...document.querySelectorAll(".artdeco-card"),
+      ...document.querySelectorAll("[class*='pv-profile-section']"),
+      ...document.querySelectorAll('div[componentkey^="entity-collection-item"]'),
+      ...document.querySelectorAll('li.artdeco-list__item')
+    ]));
+
+    // Sort top-to-bottom by their current document position
+    anchors.sort((a, b) => {
+      const aRect = a.getBoundingClientRect();
+      const bRect = b.getBoundingClientRect();
+      return (aRect.top + window.scrollY) - (bRect.top + window.scrollY);
+    });
+
+    // ScrollIntoView on each anchor — browser figures out the right container
+    for (const el of anchors) {
+      try {
+        el.scrollIntoView({ behavior: "instant", block: "start" });
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, 100)); // fast scroll
+    }
+
+    // Return to the top one final time
+    window.scrollTo(0, 0);
+    for (const m of modalsToTop) { m.scrollTop = 0; }
+    
+    // Extra wait for AJAX responses and React renders
+    await new Promise((r) => setTimeout(r, 1500));
   }
+
 
   // ─── Section Finder (v3 - Fixed) ────────────────────────────────────
 
@@ -122,38 +157,49 @@
 
   /**
    * Get top-level list items from a LinkedIn profile section.
-   * LinkedIn renders items as <li> children of the first <ul> in the section.
-   * We find that ul and return its direct <li> children.
+   * LinkedIn uses TWO different structures:
+   *   1. ul > li  (Experience)
+   *   2. div[componentkey^="entity-collection-item"]  (Education, Skills, Certs, Projects)
    */
   function getSectionItems(section) {
     if (!section) return [];
 
-    // Strategy 1: Find the first meaningful ul and return its direct li children.
-    // This is LinkedIn's standard rendering for all profile sections.
-    const allUls = section.querySelectorAll("ul");
-    for (const ul of allUls) {
-      const lis = Array.from(ul.children).filter(el => el.tagName === "LI");
-      if (lis.length > 0) {
-        // Make sure this ul is a real content list (not a nav/sub-menu)
-        // by checking the li count is reasonable
-        if (lis.length >= 1 && lis.length <= 50) {
-          return lis;
-        }
+    // Strategy 1: ul > li — pick the ul with the most direct li children
+    let bestUl = null;
+    let bestCount = 0;
+    for (const ul of section.querySelectorAll("ul")) {
+      const liCount = Array.from(ul.children).filter(el => el.tagName === "LI").length;
+      if (liCount > bestCount && liCount <= 200) {
+        bestCount = liCount;
+        bestUl = ul;
       }
     }
+    if (bestUl && bestCount > 0) {
+      return Array.from(bestUl.children).filter(el => el.tagName === "LI");
+    }
 
-    // Strategy 2: Direct class-based selectors as fallback
-    const classSelectors = [
+    // Strategy 2: div[componentkey^="entity-collection-item"] — LinkedIn's new div-based layout
+    // (Education, Licenses, Projects, Skills all use this in 2024+)
+    const entityItems = section.querySelectorAll('div[componentkey^="entity-collection-item"]');
+    if (entityItems.length > 0) return Array.from(entityItems);
+
+    // Strategy 3: LazyColumn direct div children
+    const lazyCol = section.querySelector('[data-component-type="LazyColumn"]');
+    if (lazyCol) {
+      const divChildren = Array.from(lazyCol.children).filter(el => el.tagName === "DIV");
+      if (divChildren.length > 0) return divChildren;
+    }
+
+    // Strategy 4: class-based fallback
+    for (const sel of [
       "li.artdeco-list__item",
       "li.pvs-list__paged-list-item",
       "li[class*='pvs-list__item']",
-      "li[class*='artdeco-list']",
-    ];
-    for (const sel of classSelectors) {
+    ]) {
       try {
         const items = section.querySelectorAll(sel);
         if (items.length > 0) return Array.from(items);
-      } catch (_) { /* skip invalid selector */ }
+      } catch (_) {}
     }
 
     return [];
@@ -161,40 +207,38 @@
 
   /**
    * Extract visible text lines from a list item.
-   * LinkedIn uses span[aria-hidden="true"] for visible text and
-   * span.visually-hidden for screen-reader-only text.
-   * We collect aria-hidden spans, deduplicate, and filter noise.
+   * LinkedIn uses span[aria-hidden="true"] for li-based sections (Experience)
+   * and direct <p> text for div-based sections (Education, Skills, Certs).
    */
   function getItemTexts(item) {
-    // Primary: aria-hidden spans — these are the visible text nodes LinkedIn renders
-    const ariaSpans = Array.from(item.querySelectorAll('span[aria-hidden="true"]'));
-
-    // Collect unique text values in DOM order
     const texts = [];
     const seen = new Set();
 
-    for (const span of ariaSpans) {
-      const text = span.innerText?.trim();
-      if (!text || seen.has(text)) continue;
-      // Skip single non-alphanumeric characters (dots, bullets, separators)
-      if (text.length === 1 && !/[A-Za-z0-9]/.test(text)) continue;
-      // Skip UI button text
-      if (/^(see more|show all|see less|see all|show less)$/i.test(text)) continue;
-      seen.add(text);
-      texts.push(text);
+    function add(text) {
+      const t = (text || "").trim();
+      if (!t || seen.has(t)) return;
+      if (t.length === 1 && !/[A-Za-z0-9]/.test(t)) return;
+      if (/^(see more|show all|see less|see all|show less|add|edit)$/i.test(t)) return;
+      seen.add(t);
+      texts.push(t);
     }
 
-    // Fallback: if no aria-hidden spans found, try innerText of the whole item
-    // and split by newlines
+    // Primary: span[aria-hidden="true"] — works for li-based sections (Experience)
+    for (const span of item.querySelectorAll('span[aria-hidden="true"]')) {
+      add(span.innerText);
+    }
+
+    // Secondary: <p> element text — works for div-based sections (Education, Certs, Projects)
     if (texts.length === 0) {
-      const rawLines = (item.innerText || "").split("\n")
-        .map(l => l.trim())
-        .filter(l => l.length > 0);
-      for (const line of rawLines) {
-        if (!seen.has(line) && !/^(see more|show|·)$/i.test(line)) {
-          seen.add(line);
-          texts.push(line);
-        }
+      for (const p of item.querySelectorAll("p")) {
+        add(p.innerText);
+      }
+    }
+
+    // Tertiary: full innerText split by newlines
+    if (texts.length === 0) {
+      for (const line of (item.innerText || "").split("\n")) {
+        add(line);
       }
     }
 
@@ -431,8 +475,7 @@
       const texts = getItemTexts(item);
       if (texts.length === 0) continue;
 
-      // Check if this item has nested sub-items (multi-role at same company)
-      // LinkedIn renders multiple roles at one company as a nested <ul> inside the li
+      // Check for multi-role (multiple positions at one company)
       const nestedUls = item.querySelectorAll("ul");
       let nestedItems = [];
       for (const nul of nestedUls) {
@@ -441,26 +484,44 @@
       }
 
       if (nestedItems.length > 1) {
-        // Multi-role: first text is typically the company name
+        // Multi-role: texts[0] is the company name
         const company = texts[0] || "";
         for (const nested of nestedItems) {
-          const nestedTexts = getItemTexts(nested);
-          if (nestedTexts.length > 0) {
+          const nt = getItemTexts(nested);
+          if (nt.length > 0) {
+            const dur = findDuration(nt);
             results.push({
-              title: nestedTexts[0] || "",
-              company: company,
-              duration: findDuration(nestedTexts) || "",
-              description: extractDescription(nestedTexts) || "",
+              title: nt[0] || "",
+              company,
+              duration: dur || "",
+              description: extractDescription(nt) || "",
             });
           }
         }
       } else {
-        // Single role — texts[0]=title, texts[1]=company, remaining=duration+description
+        // Single role:
+        // LinkedIn order: [title, duration, company?, employmentType?, skills?]
+        const title = texts[0] || "";
+        const duration = findDuration(texts);
+        // Company = first text that is not title, not the duration string,
+        // not an employment type label, and not a "X skills" summary
+        const company = texts.find(t =>
+          t !== title &&
+          t !== duration &&
+          t.length >= 2 &&
+          t.length < 120 &&
+          !/\bskill/i.test(t) &&
+          !/^\d+ endorsement/i.test(t) &&
+          !/^(Full.time|Part.time|Self.employed|Freelance|Contract|Internship|Apprenticeship)$/i.test(t)
+        ) || "";
+
         results.push({
-          title: texts[0] || "",
-          company: texts[1] || "",
-          duration: findDuration(texts.slice(2)) || findDuration(texts) || "",
-          description: extractDescription(texts.slice(2)) || "",
+          title,
+          company,
+          duration: duration || "",
+          description: extractDescription(
+            texts.filter(t => t !== title && t !== company && t !== duration)
+          ) || "",
         });
       }
     }
@@ -471,12 +532,13 @@
     const items = getSectionItems(section);
     return items.map(item => {
       const texts = getItemTexts(item);
-      // texts[0] = institution name, texts[1] = degree, remaining = duration/grade
-      return {
-        institution: texts[0] || "",
-        degree: texts[1] || "",
-        duration: findDuration(texts.slice(2)) || findDuration(texts) || "",
-      };
+      const institution = texts[0] || "";
+      const duration = findDuration(texts);
+      // Degree = first text that is not the institution and not the duration
+      const degree = texts.find(t =>
+        t !== institution && t !== duration && t.length > 0
+      ) || "";
+      return { institution, degree, duration: duration || "" };
     }).filter(e => e.institution);
   }
 
@@ -635,7 +697,7 @@
           await autoScroll();
           const data = scrapeProfile();
           // Scroll back to top AFTER scraping so user's view is restored
-          window.scrollTo(0, 0);
+          try { document.body.firstElementChild?.scrollIntoView({ behavior: "instant", block: "start" }); } catch (_) {}
           sendResponse({ success: true, data, pageType: "profile" });
         } catch (err) {
           sendResponse({ success: false, error: err.message, stack: err.stack });
@@ -688,8 +750,15 @@
             const sec = findSection([name]);
             if (sec) {
               const items = getSectionItems(sec);
+              // Count ALL uls and their li children for diagnosis
+              const ulStats = Array.from(sec.querySelectorAll("ul")).map(ul => ({
+                liCount: Array.from(ul.children).filter(el => el.tagName === "LI").length,
+                firstLiHtml: ul.children[0]?.tagName,
+              }));
               result[name] = {
                 itemCount: items.length,
+                ulStats,
+                sectionHtml: sec.innerHTML.substring(0, 500),
                 items: items.slice(0, 5).map((item, i) => ({
                   index: i,
                   texts: getItemTexts(item),
@@ -700,10 +769,105 @@
               result[name] = { itemCount: 0, items: [], note: "section not found" };
             }
           }
-          window.scrollTo(0, 0);
+          try { document.body.firstElementChild?.scrollIntoView({ behavior: "instant", block: "start" }); } catch (_) {}
           sendResponse({ success: true, data: result });
         } catch (err) {
           sendResponse({ success: false, error: err.message });
+        }
+      })();
+      return true;
+    } else if (request.action === "scrapeDetailSection") {
+      // Scrape a specific section type on a LinkedIn /details/ page (skills, certs, projects)
+      (async () => {
+        try {
+          // Wait for React to finish rendering the detail page
+          await new Promise(r => setTimeout(r, 2000));
+          await autoScroll();
+
+          const sectionType = request.sectionType; // "skills"|"certifications"|"projects"
+          let data = [];
+
+          // Detail pages render ALL items as div[componentkey^="entity-collection-item"]
+          const allItems = Array.from(
+            document.querySelectorAll('div[componentkey^="entity-collection-item"]')
+          );
+
+          if (sectionType === "skills") {
+            const seen = new Set();
+            for (const item of allItems) {
+              const texts = getItemTexts(item);
+              const skill = texts.find(t =>
+                t.length > 1 && t.length < 80 && !/^\d+ endorsement/i.test(t)
+              );
+              if (skill && !seen.has(skill.toLowerCase())) {
+                seen.add(skill.toLowerCase());
+                data.push(skill);
+              }
+            }
+          } else if (sectionType === "certifications") {
+            for (const item of allItems) {
+              const texts = getItemTexts(item);
+              if (!texts[0]) continue;
+              const duration = findDuration(texts);
+              data.push({
+                title: texts[0],
+                organization: texts.find(t => t !== texts[0] && t !== duration && t.length < 120) || "",
+                date: duration || "",
+              });
+            }
+            data = data.filter(c => c.title);
+          } else if (sectionType === "projects") {
+            for (const item of allItems) {
+              const texts = getItemTexts(item);
+              if (!texts[0]) continue;
+              const duration = findDuration(texts);
+              data.push({
+                title: texts[0],
+                duration: duration || "",
+                description: extractDescription(texts.filter(t => t !== texts[0] && t !== duration)) || "",
+              });
+            }
+            data = data.filter(p => p.title);
+          } else if (sectionType === "contact-info") {
+            // Contact info overlay uses generic headers and text
+            const sections = document.querySelectorAll("div[componentkey]");
+            const contactInfo = {};
+            
+            // Loop through the contact info blocks
+            for (const section of sections) {
+              const texts = getItemTexts(section);
+              if (!texts || texts.length === 0) continue;
+              
+              // Each block usually has a title like "Phone", "Email", "Birthday", "Your profile"
+              if (texts.includes("Phone")) {
+                const phoneText = texts.find(t => t.match(/[\d\-\+\(\)\s]{7,}/));
+                if (phoneText) contactInfo.phone = phoneText.trim();
+              } else if (texts.includes("Email")) {
+                const emailText = texts.find(t => t.includes("@"));
+                if (emailText) contactInfo.email = emailText.trim();
+              } else if (texts.includes("Birthday")) {
+                const bdayIdx = texts.indexOf("Birthday");
+                if (bdayIdx !== -1 && texts[bdayIdx + 1]) {
+                  contactInfo.birthday = texts[bdayIdx + 1].trim();
+                }
+              } else if (texts.includes("Your profile")) {
+                const profileUrl = texts.find(t => t.includes("linkedin.com/in/"));
+                if (profileUrl) contactInfo.linkedIn = profileUrl.trim();
+              }
+            }
+            
+            // Fallback for getting email from mailto links just in case
+            const mailto = document.querySelector('a[href^="mailto:"]');
+            if (mailto && !contactInfo.email) {
+              contactInfo.email = mailto.href.replace("mailto:", "");
+            }
+            
+            data = contactInfo;
+          }
+
+          sendResponse({ success: true, data });
+        } catch (err) {
+          sendResponse({ success: false, error: err.message, data: [] });
         }
       })();
       return true;

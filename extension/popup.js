@@ -149,31 +149,127 @@
         return;
       }
 
-      // First try sending message to existing content script
-      chrome.tabs.sendMessage(tab.id, { action: "scrapeProfile" }, (resp) => {
-        if (chrome.runtime.lastError) {
-          // Content script might not be loaded - try injecting it
-          setStatus("info", "⏳", "Injecting scraper (please wait, scrolling to trigger lazy sections)…");
-          chrome.scripting.executeScript(
-            { target: { tabId: tab.id }, files: ["content.js"] },
-            () => {
-              if (chrome.runtime.lastError) {
-                setStatus("error", "❌", "Cannot inject script. Make sure you're on LinkedIn.");
-                els.btnScrapeProfile.disabled = false;
-                return;
-              }
-              // Retry after injection
-              setTimeout(() => {
-                chrome.tabs.sendMessage(tab.id, { action: "scrapeProfile" }, handleScrapeResponse);
-              }, 500);
+      // Ensure content script is loaded then run the main scrape
+      chrome.scripting.executeScript(
+        { target: { tabId: tab.id }, files: ["content.js"] },
+        () => {
+          if (chrome.runtime.lastError) {
+            setStatus("error", "❌", "Cannot inject script. Make sure you're on LinkedIn.");
+            els.btnScrapeProfile.disabled = false;
+            return;
+          }
+          chrome.tabs.sendMessage(tab.id, { action: "scrapeProfile" }, async (resp) => {
+            if (chrome.runtime.lastError || !resp?.success) {
+              setStatus("error", "❌", resp?.error || chrome.runtime.lastError?.message || "Scrape failed.");
+              els.btnScrapeProfile.disabled = false;
+              return;
             }
-          );
-          return;
+
+            const mainData = resp.data;
+
+            // Extract username to build /details/ URLs
+            const urlMatch = tab.url?.match(/\/in\/([^/?#]+)/);
+            const username = urlMatch?.[1];
+
+            if (username) {
+              setStatus("info", "⏳", "Loading skills, certs, projects & contact info from detail pages…");
+              // Run these sequentially because they now open ACTIVE tabs. 
+              // If run concurrently, they steal focus from each other and become inactive,
+              // which breaks the IntersectionObserver lazy-loading.
+              const skills = await scrapeDetailPage(username, "skills");
+              const certs = await scrapeDetailPage(username, "certifications");
+              const projects = await scrapeDetailPage(username, "projects");
+              const contactInfo = await scrapeDetailPage(username, "contact-info");
+              
+              if (skills.length > 0)   mainData.technicalSkills = skills;
+              if (certs.length > 0)    mainData.certifications   = certs;
+              if (projects.length > 0) mainData.projects         = projects;
+              
+              // Merge contact info
+              if (contactInfo) {
+                if (contactInfo.phone) mainData.phone = contactInfo.phone;
+                if (contactInfo.email) mainData.email = contactInfo.email;
+                if (contactInfo.birthday) mainData.birthday = contactInfo.birthday;
+                // Don't overwrite the main profile LinkedIn URL unless it's missing
+                if (contactInfo.linkedIn && !mainData.linkedIn) mainData.linkedIn = contactInfo.linkedIn;
+              }
+            }
+
+            handleScrapeResponse({ success: true, data: mainData, pageType: "profile" });
+          });
         }
-        handleScrapeResponse(resp);
+      );
+    });
+  }
+
+  /**
+   * Open a LinkedIn /details/ page in a background tab.
+   * Content script is already auto-injected via manifest on all linkedin.com pages.
+   * We just wait for it to render then send the scrape message.
+   */
+  function scrapeDetailPage(username, sectionType) {
+    let url;
+    if (sectionType === "contact-info") {
+      url = `https://www.linkedin.com/in/${username}/overlay/contact-info/`;
+    } else {
+      url = `https://www.linkedin.com/in/${username}/details/${sectionType}/`;
+    }
+
+    return new Promise((resolve) => {
+      let resolved = false;
+      const done = (data) => { if (!resolved) { resolved = true; resolve(data || []); } };
+      const timeout = setTimeout(() => done([]), 60000);
+
+      chrome.windows.create({
+        url,
+        type: "popup",
+        focused: false, // Don't steal focus from our extension popup
+        width: 1000,
+        height: 800,
+        left: -10000,   // Place it off-screen
+        top: 0
+      }, (newWindow) => {
+        const tabId = newWindow.tabs[0].id;
+
+        function onUpdated(updatedId, changeInfo) {
+          if (updatedId !== tabId || changeInfo.status !== "complete") return;
+          chrome.tabs.onUpdated.removeListener(onUpdated);
+
+          // Wait 8s for LinkedIn's React to render the detail page
+          // (manifest auto-injects content.js — no manual injection needed)
+          setTimeout(() => {
+            chrome.tabs.sendMessage(
+              tabId,
+              { action: "scrapeDetailSection", sectionType },
+              (r) => {
+                if (chrome.runtime.lastError) {
+                  // Content script might still be initializing — retry once after 5s
+                  setTimeout(() => {
+                    chrome.tabs.sendMessage(
+                      tabId,
+                      { action: "scrapeDetailSection", sectionType },
+                      (r2) => cleanup(r2?.data || [], newWindow.id)
+                    );
+                  }, 5000);
+                  return;
+                }
+                cleanup(r?.data || [], newWindow.id);
+              }
+            );
+          }, 8000);
+        }
+
+        function cleanup(data, windowId) {
+          clearTimeout(timeout);
+          if (windowId) chrome.windows.remove(windowId).catch(() => {});
+          done(data);
+        }
+
+        chrome.tabs.onUpdated.addListener(onUpdated);
       });
     });
   }
+
 
   function handleScrapeResponse(resp) {
     if (!resp?.success) {
